@@ -20,35 +20,6 @@ class Hello(APIView):
         return Response("done")
 
 
-class ExecuteCodeAPIView(APIView):
-    throttle_classes = [ApiThrottle]
-    def post(self, request):
-        serializer = CodeExecuteSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        language = serializer.validated_data['language'].lower()
-        code = serializer.validated_data['code']
-        test_cases = serializer.validated_data['testCases']
-        payload = {
-            "language": language,
-            "code": code,
-            "testCases": test_cases
-        }
-        try:
-            response = requests.post(
-                settings.COMPILER_URL,
-                json=payload,
-                headers={"Content-Type": "application/json"},
-                timeout=15
-            )
-            
-            return Response(response.json(), status=response.status_code)
-
-        except requests.exceptions.RequestException as e:
-            return Response(
-                {"success": False, "message": f"External API Error: {str(e)}"}, 
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
 
 class FTC(APIView):
     throttle_classes = [ApiThrottle]
