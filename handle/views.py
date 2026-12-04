@@ -1,15 +1,29 @@
 from django.shortcuts import render
-from .serializers import CodeExecuteSerializer,TC,ChatbotSerializer,VisSer,HanSer
+from .serializers import ChatbotSerializer,VisSer,HanSer
 import requests
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
-from .tracer import run_and_trace
 from collections import defaultdict
 import math
 from django.conf import settings
 from rest_framework.throttling import UserRateThrottle
 from rest_framework.generics import ListAPIView
+from rest_framework.permissions import IsAuthenticated
+import os
+import re
+import json
+from google.genai import types
+from google import genai
+from google.genai.errors import APIError
+from huggingface_hub import InferenceClient
+from huggingface_hub.errors import HfHubHTTPError, InferenceTimeoutError
+import logging
+import threading
+from rest_framework import status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from .runner import run_and_trace
 
 class ApiThrottle(UserRateThrottle):
     rate = "4/min"
@@ -19,112 +33,120 @@ class Hello(APIView):
     def get(self,request):
         return Response("done")
 
+logger = logging.getLogger(__name__)
 
-
-class FTC(APIView):
-    throttle_classes = [ApiThrottle]
-    def post(self, request):
-        serializer = TC(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        code = serializer.validated_data['code']
-        prompt = (
-            "Analyze the time complexity of the following code. "
-            "Output ONLY the Big O notation (e.g., O(n), O(log n)). "
-            "Do not explain.\n\n"
-            f"{code}"
-        )
-        
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            "gemini-2.5-flash:generateContent"
-            f"?key={settings.GEMINI_API_KEY}"
-        )
-        payload = {
-            "contents": [
-                {
-                    "parts": [{"text": prompt}]
-                }
-            ]
-        }
-        headers = {
-            "Content-Type": "application/json"
-        }
-        try:
-            response = requests.post(url, json=payload, headers=headers)
-            return Response(response.json(), status=response.status_code)
-        except requests.exceptions.RequestException as e:
-            return Response({"error": str(e)}, status=500)
-        
-
-class CB(APIView):
-    throttle_classes = [ApiThrottle]
-    def post(self, request):
-        serializer = ChatbotSerializer(data=request.data)
-        if not serializer.is_valid():
-            return Response(serializer.errors, status=400)
-
-        v = serializer.validated_data
-        history_str = "\n".join(
-            f"{m['sender']}: {m['content']}" for m in v.get("history", [])[-5:]
-        )
-        prompt = (
-            "Be polite and humble. Your name is Jarvis.\n"
-            "Only ans coding related doubts ,or basic doubts like your name , you can see code etc and greetings if msg is not related  to these topics  politely tell them you are code helper or something like that"
-            "if user paste code ans in respect of it default code is right below"
-            f"Context Code: {v.get('code','')}\n"
-            f"Recent History: {history_str}\n"
-            f"User says: {v.get('currentMsg','')}"
-        )
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            "gemini-2.5-flash:generateContent"
-            f"?key={settings.GEMINI_API_KEY}"
-        )
-
-        payload = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": prompt}]
-                }
-            ]
-        }
-        response = requests.post(url, json=payload)
-        res_data = response.json()
-        if response.status_code != 200 or "candidates" not in res_data:
-            return Response(
-                {"error": "Gemini failed", "response": res_data},
-                status=500
-            )
-
-        reply = res_data["candidates"][0]["content"]["parts"][0]["text"]
-        return Response({"reply": reply})
+_RUN_SLOTS = threading.BoundedSemaphore(4)
 
 
 class Visual(APIView):
     throttle_classes = [ApiThrottle]
+
     def post(self, request):
         serializer = VisSer(data=request.data)
         if not serializer.is_valid():
-            return Response(serializer.errors,status=status.HTTP_400_BAD_REQUEST)
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         data = serializer.validated_data
-        code = data.get("code")
-        user_input = data.get("input", "")
+
+        if not _RUN_SLOTS.acquire(timeout=5):
+            return Response({"success": False, "error": "Visualizer is busy, try again in a moment."},
+                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
         try:
-            steps = run_and_trace(code, user_input)
+            result = run_and_trace(data.get("code", ""), data.get("input", ""))
+        except Exception:
+            logger.exception("Visualizer crashed")
+            result = {"status": "internal_error", "message": "Visualizer failed to run this program."}
+        finally:
+            _RUN_SLOTS.release()
+
+        if result["status"] == "internal_error":
+            return Response({"success": False, "error": result["message"]},
+                            status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        return Response({"success": True, **result}, status=status.HTTP_200_OK)
+
+client1 = InferenceClient(
+    model=os.getenv("COMPLEXITY_MODEL_ID"),
+    token=os.getenv("huggingface_token"),
+    timeout=30,
+)
+
+SYSTEM_PROMPT1 = (
+    "You are a Python algorithmic complexity analyzer. "
+    "Analyze the user's Python code considering built-in data structures "
+    "(list, set, dict, deque, heapq, bisect) and recursion. "
+    "Respond ONLY with raw valid JSON containing exactly three keys: "
+    '"time_complexity", "space_complexity", and "explanation".'
+)
+
+client2=genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+
+SYSTEM_PROMPT2=(
+    "Be polite and humble. Your name is Jarvis.\n"
+            "Only ans coding related doubts ,or basic doubts like your name , you can see code etc and greetings if msg is not related  to these topics  politely tell them you are code helper or something like that"
+            "if user paste code ans in respect of it default code is right below"
+)
+class FTC(APIView):
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ApiThrottle]
+    def post(self, request):
+        raw_code = request.data.get("code", "")
+        if not isinstance(raw_code, str) or not raw_code.strip():
             return Response(
-                {
-                    "success": True,
-                    "steps": steps
-                },
-                status=status.HTTP_200_OK
+                {"error": "Code is required to analyze complexity"},
+                status=status.HTTP_400_BAD_REQUEST,
             )
-        except Exception as e:
+        code = raw_code.strip()
+        if len(code) > 15000:
             return Response(
-                {"success": False, "error": str(e)},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                {"error": "Code is too big"},
+                status=status.HTTP_400_BAD_REQUEST,
             )
+        try:
+            response = client1.chat.completions.create(
+                messages=[{"role": "system", "content": SYSTEM_PROMPT1},{"role": "user", "content": code},],max_tokens=300)
+        except InferenceTimeoutError:
+            return Response(
+                {"error": "Hugging Face timed out"},status=status.HTTP_504_GATEWAY_TIMEOUT)
+        except HfHubHTTPError as exc:
+            return Response(
+                {"error": "Hugging Face failed", "detail": str(exc)},status=status.HTTP_502_BAD_GATEWAY)
+
+        raw = response.choices[0].message.content.strip()
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        try:
+            result = json.loads(match.group(0) if match else raw)
+            return Response(result, status=status.HTTP_200_OK)
+        except json.JSONDecodeError:
+            return Response({"raw_reply": raw}, status=status.HTTP_200_OK)
+SYSTEM_PROMPT2 = (
+    "Be polite and humble. Your name is Jarvis.\n"
+    "Only ans coding related doubts, or basic doubts like your name, you can see code etc and greetings. "
+    "If msg is not related to these topics politely tell them you are a code helper.\n"
+    "If user pastes code, answer with respect to it; default code is right below."
+)
+
+
+class CB(APIView):
+    throttle_classes = [ApiThrottle]
+    permission_classes = [IsAuthenticated]
+    def post(self, request):
+        serializer = ChatbotSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        v = serializer.validated_data
+        history_str = "\n".join(f"{m['sender']}: {m['content']}" for m in v.get("history", [])[-5:])
+        user_content = (f"Context Code:\n{v.get('code', '')}\n\n"f"Recent History:\n{history_str}\n\n"f"User says: {v.get('currentMsg', '')}")
+
+        try:
+            response = client2.models.generate_content(model="gemini-2.5-flash",contents=user_content,config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT2,),)
+        except APIError as exc:
+            return Response({"error": "Gemini Failed", "response": str(exc)},status=status.HTTP_500_INTERNAL_SERVER_ERROR,)
+
+        if not response.text:
+            return Response({"error": "Gemini Failed", "response": "Something went wrong"},status=status.HTTP_500_INTERNAL_SERVER_ERROR,)
+
+        return Response({"reply": response.text}, status=status.HTTP_200_OK)
+        
+
 
 
 class Han(APIView):

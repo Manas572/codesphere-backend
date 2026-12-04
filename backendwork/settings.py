@@ -4,12 +4,17 @@ Django settings for backendwork project.
 
 from pathlib import Path
 import os
-from dotenv import load_dotenv
 
-load_dotenv()
+import dj_database_url
+from django.core.exceptions import ImproperlyConfigured
+from dotenv import load_dotenv
 
 # Base directory
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+
+if not os.getenv("DATABASE_URL"):
+    raise ImproperlyConfigured("DATABASE_URL is not set in the environment or backend .env file.")
 
 
 SECRET_KEY = os.getenv(
@@ -75,11 +80,16 @@ WSGI_APPLICATION = 'backendwork.wsgi.application'
 
 
 DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
-    }
+    "default": dj_database_url.config(
+        conn_max_age=300,
+        conn_health_checks=True,
+        disable_server_side_cursors=True,
+    )
 }
+DATABASES["default"].setdefault("OPTIONS", {}).setdefault("sslmode", "require")
+
+AUTH_URL = os.getenv("AUTH_URL", "").strip()
+JWKS_URL = os.getenv("JWKS_URL", "").strip()
 
 
 AUTH_PASSWORD_VALIDATORS = [
@@ -106,6 +116,12 @@ USE_TZ = True
 # settings.py
 
 REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "handle.authentication.NeonJWTAuthentication",
+    ],
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.IsAuthenticated",
+    ],
     "DEFAULT_THROTTLE_CLASSES": [
         "rest_framework.throttling.UserRateThrottle",
         "rest_framework.throttling.AnonRateThrottle",
