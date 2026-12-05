@@ -19,7 +19,9 @@ from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
 from .runner import run_and_trace
-from .serializers import ChatbotSerializer, HanSer, VisSer
+from .serializers import ChatbotSerializer, HanSer, VisSer,CFCoachMessageSerializer,CFCoachSerializer
+from groq import Groq
+from groq import APITimeoutError, APIError as GroqAPIError, Groq, RateLimitError as GroqRateLimitError
 
 class AIThrottle(UserRateThrottle):
     scope = "ai"
@@ -385,4 +387,144 @@ class Contestinfo(APIView):
             return Response(derived_data, status=status.HTTP_200_OK)
         except requests.exceptions.RequestException:
             return Response({"error": "Failed to connect to Codeforces"},status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+client3 = Groq(api_key=os.environ.get("GROQ_API_KEY"),timeout=20.0,)
+
+CF_COACH_PROMPT = (
+    "You are a concise, data-driven Codeforces coach. "
+    "Use ONLY the provided profile, submission stats, and contest analytics JSON to answer. "
+    "Cite specific numbers (ratings, tag solve rates, recent rank trends). "
+    "Do not invent contest results or ratings that are not in the data."
+)
+
+class CFError(Exception):
+    def __init__(self, message, http_status=status.HTTP_502_BAD_GATEWAY):
+        super().__init__(message)
+        self.message = message
+        self.http_status = http_status
+
+
+def _cf_get(url, params, timeout):
+    try:
+        resp = requests.get(url, params=params, timeout=timeout)
+        data = resp.json()
+    except (requests.exceptions.RequestException, ValueError):
+        raise CFError("Failed to connect to Codeforces")
+    if data.get("status") != "OK":
+        raise CFError(data.get("comment", "Codeforces API returned error"),
+                      status.HTTP_404_NOT_FOUND if resp.status_code == 400 else status.HTTP_502_BAD_GATEWAY)
+    return data
+
+
+def get_cf_profile(handle):
+    key = f"cf:profile:{handle}"
+    data = cache.get(key)
+    if data is None:
+        data = _cf_get(settings.CODEFORCES_USER_INFO, {"handles": handle}, 5)
+        cache.set(key, data, 1000)
+    return data
+
+
+def get_cf_submission_stats(handle):
+    key = f"cf:submissions:{handle}"
+    data = cache.get(key)
+    if data is None:
+        raw = _cf_get(settings.CODEFORCES_USER_STATUS, {"handle": handle}, 10)
+        data = derive_stats(clean_submissions(raw["result"]))
+        cache.set(key, data, 600)
+    return data
+
+
+def get_cf_contest_stats(handle):
+    key = f"cf:contests:{handle}"
+    data = cache.get(key)
+    if data is None:
+        raw = _cf_get(settings.CODEFORCES_USER_RATING, {"handle": handle}, 5)
+        data = derive_contest_analytics(raw["result"])
+        cache.set(key, data, 20000)
+    return data
+
+
+def build_coach_context(profile, sub_stats, contest_stats):
+    user = profile["result"][0]
+    prof = {k: user.get(k) for k in ("handle", "rating", "maxRating", "rank", "maxRank")}
+    tags = []
+    for tag, s in sub_stats.get("tag_stats", {}).items():
+        rate = round(s["solved"] / s["attempted"] * 100, 1) if s["attempted"] else 0
+        tags.append({"tag": tag, **s, "solve_rate_pct": rate})
+    tags.sort(key=lambda t: t["attempted"], reverse=True)
+    weakest = sorted((t for t in tags if t["attempted"] >= 5),
+                     key=lambda t: t["solve_rate_pct"])[:5]
+
+    lifetime, recent_stats, last_contests = None, None, []
+    if contest_stats:
+        lifetime = {k: v for k, v in contest_stats[0].items() if k != "graphData"}
+        recent_stats = contest_stats[1] if len(contest_stats) > 1 else None
+        last_contests = [
+            {"name": g["contestName"], "rank": g["rank"], "delta": g["delta"], "rating": g["rating"]}
+            for g in contest_stats[0]["graphData"][-10:]
+        ]
+
+    return {
+        "profile": prof,
+        "solved_by_rating": sub_stats.get("rating_bucket", {}),
+        "verdicts": sub_stats.get("verdicts", {}),
+        "top_tags": tags[:15],
+        "weakest_tags_min5_attempts": weakest,
+        "contests_lifetime": lifetime,
+        "contests_recent": recent_stats,
+        "last_10_contests": last_contests,
+    }
+
+
+class CFCoach(APIView):
+    throttle_classes = [AIThrottle]
+    permission_classes = [IsAuthenticated]
+    def post(self, request):
+        serializer = CFCoachSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        v = serializer.validated_data
+        handle = v["userId"].strip().lower()
+
+        try:
+            context = build_coach_context(
+                get_cf_profile(handle),
+                get_cf_submission_stats(handle),
+                get_cf_contest_stats(handle),
+            )
+        except CFError as exc:
+            return Response({"error": exc.message}, status=exc.http_status)
+
+        messages = [
+            {"role": "system", "content": CF_COACH_PROMPT},
+            {"role": "system", "content": "USER DATA (JSON):\n" + json.dumps(context, separators=(",", ":"))},
+        ]
+        for m in v.get("history", [])[-6:]:
+            messages.append({"role": "assistant" if m["sender"] == "bot" else "user",
+                             "content": m["content"]})
+        messages.append({"role": "user", "content": v["message"]})
+
+        try:
+            completion = client3.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=messages,
+                temperature=0.4,
+                max_tokens=600,
+            )
+        except GroqRateLimitError:
+            return Response({"error": "Coach is busy, try again shortly."},
+                            status=status.HTTP_429_TOO_MANY_REQUESTS)
+        except APITimeoutError:
+            return Response({"error": "Coach timed out"}, status=status.HTTP_504_GATEWAY_TIMEOUT)
+        except GroqAPIError as exc:
+            logger.exception("Groq failed")
+            return Response({"error": "Coach failed", "detail": str(exc)},
+                            status=status.HTTP_502_BAD_GATEWAY)
+
+        reply = (completion.choices[0].message.content or "").strip()
+        if not reply:
+            return Response({"error": "Coach returned an empty reply"},
+                            status=status.HTTP_502_BAD_GATEWAY)
+        return Response({"reply": reply}, status=status.HTTP_200_OK)
 
