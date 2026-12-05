@@ -31,6 +31,7 @@ ALLOWED_HOSTS = [
 
 
 INSTALLED_APPS = [
+    "daphne",
     'django.contrib.admin',
     'django.contrib.auth',
     'django.contrib.contenttypes',
@@ -58,6 +59,18 @@ MIDDLEWARE = [
 
 
 ROOT_URLCONF = 'backendwork.urls'
+
+REDIS_URL = os.getenv("REDIS_URL")
+if not REDIS_URL:
+    raise ImproperlyConfigured("REDIS_URL is not set in the environment or backend .env file.")
+
+CHANNEL_LAYERS = {
+    "default": {
+        "BACKEND": "channels_redis.core.RedisChannelLayer",
+        "CONFIG": {"hosts": [REDIS_URL]},
+    },
+}
+
 
 
 TEMPLATES = [
@@ -140,7 +153,6 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-COMPILER_URL = os.getenv("COMPILER_URL")
 CODEFORCES_USER_INFO = os.getenv("CODEFORCES_USER_INFO")
 CODEFORCES_USER_STATUS = os.getenv("CODEFORCES_USER_STATUS")
 CODEFORCES_USER_RATING = os.getenv("CODEFORCES_USER_RATING")

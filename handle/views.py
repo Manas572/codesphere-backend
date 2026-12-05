@@ -1,36 +1,36 @@
-from django.shortcuts import render
-from .serializers import ChatbotSerializer,VisSer,HanSer
-import requests
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework import status
-from collections import defaultdict
+import json
+import logging
 import math
-from django.conf import settings
-from rest_framework.throttling import UserRateThrottle
-from rest_framework.generics import ListAPIView
-from rest_framework.permissions import IsAuthenticated
 import os
 import re
-import json
-from google.genai import types
+import threading
+from collections import defaultdict
+import requests
+from django.conf import settings
+from django.core.cache import cache
 from google import genai
+from google.genai import types
 from google.genai.errors import APIError
 from huggingface_hub import InferenceClient
 from huggingface_hub.errors import HfHubHTTPError, InferenceTimeoutError
-import logging
-import threading
 from rest_framework import status
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 from rest_framework.views import APIView
 from .runner import run_and_trace
+from .serializers import ChatbotSerializer, HanSer, VisSer
 
-class ApiThrottle(UserRateThrottle):
+class AIThrottle(UserRateThrottle):
+    scope = "ai"
     rate = "4/min"
 
+class CFThrottle(UserRateThrottle):
+    scope = "cf"
+    rate = "30/min"
+
 class Hello(APIView):
-    throttle_classes = [ApiThrottle]
-    def get(self,request):
+    def get(self, request):
         return Response("done")
 
 logger = logging.getLogger(__name__)
@@ -39,7 +39,7 @@ _RUN_SLOTS = threading.BoundedSemaphore(4)
 
 
 class Visual(APIView):
-    throttle_classes = [ApiThrottle]
+    throttle_classes = [CFThrottle]
 
     def post(self, request):
         serializer = VisSer(data=request.data)
@@ -77,16 +77,9 @@ SYSTEM_PROMPT1 = (
     '"time_complexity", "space_complexity", and "explanation".'
 )
 
-client2=genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-
-SYSTEM_PROMPT2=(
-    "Be polite and humble. Your name is Jarvis.\n"
-            "Only ans coding related doubts ,or basic doubts like your name , you can see code etc and greetings if msg is not related  to these topics  politely tell them you are code helper or something like that"
-            "if user paste code ans in respect of it default code is right below"
-)
 class FTC(APIView):
     permission_classes = [IsAuthenticated]
-    throttle_classes = [ApiThrottle]
+    throttle_classes = [AIThrottle]
     def post(self, request):
         raw_code = request.data.get("code", "")
         if not isinstance(raw_code, str) or not raw_code.strip():
@@ -117,6 +110,8 @@ class FTC(APIView):
             return Response(result, status=status.HTTP_200_OK)
         except json.JSONDecodeError:
             return Response({"raw_reply": raw}, status=status.HTTP_200_OK)
+
+client2=genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 SYSTEM_PROMPT2 = (
     "Be polite and humble. Your name is Jarvis.\n"
     "Only ans coding related doubts, or basic doubts like your name, you can see code etc and greetings. "
@@ -126,7 +121,7 @@ SYSTEM_PROMPT2 = (
 
 
 class CB(APIView):
-    throttle_classes = [ApiThrottle]
+    throttle_classes = [AIThrottle]
     permission_classes = [IsAuthenticated]
     def post(self, request):
         serializer = ChatbotSerializer(data=request.data)
@@ -146,31 +141,26 @@ class CB(APIView):
 
         return Response({"reply": response.text}, status=status.HTTP_200_OK)
         
-
-
-
 class Han(APIView):
-    throttle_classes = [ApiThrottle]
+    throttle_classes = [CFThrottle]
+    permission_classes = [IsAuthenticated]
     def get(self, request):
         serializer = HanSer(data=request.query_params)
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        userId = serializer.validated_data["userId"]
+        userId = serializer.validated_data["userId"].strip().lower()
+        cache_key = f"cf:profile:{userId}"
+        cached_data = cache.get(cache_key)
+        if cached_data is not None:
+            return Response(cached_data, status=status.HTTP_200_OK)
         try:
-            response = requests.get(
-                f"{settings.CODEFORCES_USER_INFO}?handles={userId}",
-                timeout=5
-            )
-            return Response(response.json(), status=response.status_code)
-
-        except requests.exceptions.RequestException:
-            return Response(
-                {"error": "Failed to connect to Codeforces"},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
-        
-
-
+            response = requests.get(f"{settings.CODEFORCES_USER_INFO}?handles={userId}",timeout=5,)
+            data = response.json()
+        except (requests.exceptions.RequestException, ValueError):
+            return Response({"error": "Failed to connect to Codeforces"},status=status.HTTP_502_BAD_GATEWAY,)
+        if response.status_code == 200 and data.get("status") == "OK":
+            cache.set(cache_key, data, 1000)
+        return Response(data, status=response.status_code)
 
 VERDICT_MAP = {
     "OK": "OK",
@@ -192,16 +182,14 @@ def clean_submissions(submissions):
 
     for sub in submissions:
         p = sub["problem"]
-        key = f"{p['contestId']}-{p['index']}"
-
+        key = f"{p.get('contestId','gym')}-{p['index']}"
         if problems[key]["rating"] is None:
             problems[key]["rating"] = p.get("rating")
             problems[key]["tags"] = p.get("tags", [])
 
-        verdict = sub["verdict"]
+        verdict = sub.get("verdict","OTHER")
         normalized = VERDICT_MAP.get(verdict, "OTHER")
         problems[key]["counts"][normalized] += 1
-
         if verdict == "OK":
             problems[key]["accepted"] = True
 
@@ -228,12 +216,9 @@ def derive_stats(cleaned_data):
         tags = problem["tags"]
         counts = problem["counts"]
         accepted = problem["accepted"]
-
         total_submissions = sum(counts.values())
-
         if accepted and rating is not None:
             rating_count[str(rating)] += 1
-
         for verdict, cnt in counts.items():
             verdict_count[verdict] += cnt
         for tag in tags:
@@ -249,41 +234,36 @@ def derive_stats(cleaned_data):
     }
 
 class Subinfo(APIView):
-    throttle_classes = [ApiThrottle]
+    throttle_classes = [CFThrottle]
+    permission_classes=[IsAuthenticated]
     def get(self, request):
         serializer = HanSer(data=request.query_params)
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        userId = serializer.validated_data["userId"]
+        userId = serializer.validated_data["userId"].strip().lower()
+        cache_key=f"cf:submissions:{userId}"
+        cache_data=cache.get(cache_key)
+        if cache_data is not None:
+            return Response(cache_data,status=status.HTTP_200_OK)
         try:
-            response = requests.get(
-                f"{settings.CODEFORCES_USER_STATUS}?handle={userId}",
-                timeout=10
-            )
+            response = requests.get(f"{settings.CODEFORCES_USER_STATUS}?handle={userId}",timeout=10)
             response.raise_for_status()
             data = response.json()
             if data["status"] != "OK":
-                return Response(
-                    {"error": "Codeforces API returned error"},
-                    status=status.HTTP_502_BAD_GATEWAY
-                )
+                return Response({"error": "Codeforces API returned error"},status=status.HTTP_502_BAD_GATEWAY)
             cleaned_data = clean_submissions(data["result"])
             derived_data=derive_stats(cleaned_data)
+            cache.set(cache_key,derived_data,600)
             return Response(derived_data, status=status.HTTP_200_OK)
         except requests.exceptions.RequestException:
-            return Response(
-                {"error": "Failed to connect to Codeforces"},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+            return Response({"error": "Failed to connect to Codeforces"},status=status.HTTP_500_INTERNAL_SERVER_ERROR)
         
 
 def compute_iqr(ranks):
     sorted_ranks = sorted(ranks)
     n = len(sorted_ranks)
-
     q1 = sorted_ranks[n // 4]
     q3 = sorted_ranks[(3 * n) // 4]
-
     return q3 - q1
 
 def recent(ranks, deltas):
@@ -383,29 +363,26 @@ def derive_contest_analytics(contests):
 
 
 class Contestinfo(APIView):
-    throttle_classes = [ApiThrottle]
+    throttle_classes = [CFThrottle]
+    permission_classes=[IsAuthenticated]
     def get(self,request):
         serializer=HanSer(data=request.query_params)
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        userId = serializer.validated_data["userId"]
+        userId = serializer.validated_data["userId"].strip().lower()
+        cache_key=f"cf:contests:{userId}"
+        cache_data=cache.get(cache_key)
+        if cache_data is not None:
+            return Response(cache_data,status=status.HTTP_200_OK)
         try:
-            response = requests.get(
-                f"{settings.CODEFORCES_USER_RATING}?handle={userId}",
-                timeout=5
-            )
+            response = requests.get(f"{settings.CODEFORCES_USER_RATING}?handle={userId}",timeout=5)
             response.raise_for_status()
             data = response.json()
             if data["status"] != "OK":
-                return Response(
-                    {"error": "Codeforces API returned error"},
-                    status=status.HTTP_502_BAD_GATEWAY
-                )
+                return Response({"error": "Codeforces API returned error"},status=status.HTTP_502_BAD_GATEWAY)
             derived_data=derive_contest_analytics(data["result"])
+            cache.set(cache_key,derived_data,20000)
             return Response(derived_data, status=status.HTTP_200_OK)
         except requests.exceptions.RequestException:
-            return Response(
-                {"error": "Failed to connect to Codeforces"},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
-            )
+            return Response({"error": "Failed to connect to Codeforces"},status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
